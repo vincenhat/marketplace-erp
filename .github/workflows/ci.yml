@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install
+        run: npm ci
+
+      - name: Prisma validate
+        run: npx prisma validate
+
+      - name: Prisma generate
+        run: npx prisma generate
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        env:
+          # Placeholders so build does not fail on missing env at module load.
+          DATABASE_URL: 'postgresql://placeholder@localhost:5432/placeholder'
+          DIRECT_URL: 'postgresql://placeholder@localhost:5432/placeholder'
+          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: 'pk_test_placeholder'
+          CLERK_SECRET_KEY: 'sk_test_placeholder'
+          INNGEST_EVENT_KEY: 'placeholder'
+          INNGEST_SIGNING_KEY: 'placeholder'
+          NEXT_PUBLIC_APP_URL: 'http://localhost:3000'
+        run: npm run build

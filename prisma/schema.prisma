@@ -1,0 +1,263 @@
+// Marketplace ERP — initial schema
+//
+// Conventions:
+//  - Money is stored as BigInt (cents). Always paired with a currency code
+//    in the same row (or referenced via a parent model).
+//  - All tables use snake_case via @@map / @map.
+//  - Primary keys are UUIDs (uuid_generate_v7 once available; fall back to
+//    pgcrypto's gen_random_uuid for now).
+//
+// This schema only contains the foundation needed for Phase 1 (auth, org,
+// marketplace accounts, warehouses, accounting backbone, FX rates, audit log).
+// Catalog / inventory / orders / settlements come in later phases (see
+// roadmap in marketplace-erp-brief.md).
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "rhel-openssl-3.0.x"]
+}
+
+datasource db {
+  provider     = "postgresql"
+  url          = env("DATABASE_URL")
+  directUrl    = env("DIRECT_URL")
+  // Required Postgres extensions: pgcrypto (uuid), pg_partman (later, for
+  // partitioning order_events / settlement_lines after volume grows).
+}
+
+// =============================================================================
+// Tenancy & Auth
+// =============================================================================
+
+model Organization {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String
+  legalName   String?  @map("legal_name")
+  baseCurrency String  @default("USD") @map("base_currency")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  users               User[]
+  marketplaceAccounts MarketplaceAccount[]
+  warehouses          Warehouse[]
+  accounts            Account[]
+  journalEntries      JournalEntry[]
+
+  @@map("organizations")
+}
+
+enum UserRole {
+  OWNER
+  ADMIN
+  FINANCE
+  OPS
+  VIEWER
+}
+
+model User {
+  id             String   @id @default(uuid()) @db.Uuid
+  clerkId        String   @unique @map("clerk_id")
+  email          String   @unique
+  name           String?
+  role           UserRole @default(VIEWER)
+  organizationId String   @map("organization_id") @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  auditLogs AuditLog[]
+
+  @@index([organizationId])
+  @@map("users")
+}
+
+// =============================================================================
+// Marketplace & Warehouses
+// =============================================================================
+
+enum MarketplaceProvider {
+  AMAZON
+  WALMART
+  SHOPIFY
+  EBAY
+  TIKTOK
+}
+
+enum MarketplaceRegion {
+  US
+  CA
+  MX
+  EU
+  UK
+  JP
+  AU
+}
+
+model MarketplaceAccount {
+  id              String              @id @default(uuid()) @db.Uuid
+  organizationId  String              @map("organization_id") @db.Uuid
+  organization    Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  provider        MarketplaceProvider
+  region          MarketplaceRegion
+  marketplaceId   String              @map("marketplace_id")
+  /// Display label e.g. "Amazon US Main"
+  label           String
+  enabled         Boolean             @default(false)
+  /// Encrypted credentials blob (jsonb). Plain object only at decryption time.
+  credentialsCipher Bytes?            @map("credentials_cipher")
+  createdAt       DateTime            @default(now()) @map("created_at")
+  updatedAt       DateTime            @updatedAt @map("updated_at")
+
+  @@unique([organizationId, provider, region, marketplaceId])
+  @@index([organizationId])
+  @@map("marketplace_accounts")
+}
+
+enum WarehouseKind {
+  FBA
+  OWN
+  THIRD_PARTY_LOGISTICS
+}
+
+model Warehouse {
+  id             String        @id @default(uuid()) @db.Uuid
+  organizationId String        @map("organization_id") @db.Uuid
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  kind           WarehouseKind
+  code           String
+  name           String
+  country        String        @default("US")
+  active         Boolean       @default(true)
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+
+  @@unique([organizationId, code])
+  @@index([organizationId])
+  @@map("warehouses")
+}
+
+// =============================================================================
+// Accounting (double-entry)
+// =============================================================================
+
+enum AccountType {
+  ASSET
+  LIABILITY
+  EQUITY
+  REVENUE
+  EXPENSE
+}
+
+model Account {
+  id             String      @id @default(uuid()) @db.Uuid
+  organizationId String      @map("organization_id") @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  code           String
+  name           String
+  type           AccountType
+  qboAccountId   String?     @map("qbo_account_id")
+  active         Boolean     @default(true)
+  createdAt      DateTime    @default(now()) @map("created_at")
+  updatedAt      DateTime    @updatedAt @map("updated_at")
+
+  journalLines JournalLine[]
+
+  @@unique([organizationId, code])
+  @@index([organizationId])
+  @@map("accounts")
+}
+
+enum JournalSyncStatus {
+  PENDING
+  SYNCED
+  SYNC_FAILED
+  IGNORED
+}
+
+model JournalEntry {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @map("organization_id") @db.Uuid
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  date           DateTime
+  description    String
+  /// Discriminator e.g. "order", "settlement", "manual", "fx_revaluation"
+  sourceType     String       @map("source_type")
+  /// FK reference to the source row (string id, not enforced)
+  sourceId       String?      @map("source_id")
+  qboJournalId   String?      @map("qbo_journal_id")
+  qboSyncedAt    DateTime?    @map("qbo_synced_at")
+  syncStatus     JournalSyncStatus @default(PENDING) @map("sync_status")
+  syncError      String?      @map("sync_error")
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
+
+  lines JournalLine[]
+
+  @@index([organizationId, date])
+  @@index([sourceType, sourceId])
+  @@map("journal_entries")
+}
+
+model JournalLine {
+  id              String   @id @default(uuid()) @db.Uuid
+  journalEntryId  String   @map("journal_entry_id") @db.Uuid
+  journalEntry    JournalEntry @relation(fields: [journalEntryId], references: [id], onDelete: Cascade)
+  accountId       String   @map("account_id") @db.Uuid
+  account         Account  @relation(fields: [accountId], references: [id])
+  /// Always USD cents. Native amount/currency tracked separately when relevant.
+  debitCents      BigInt   @default(0) @map("debit_cents")
+  creditCents     BigInt   @default(0) @map("credit_cents")
+  memo            String?
+
+  @@index([journalEntryId])
+  @@index([accountId])
+  @@map("journal_lines")
+}
+
+// =============================================================================
+// FX Rates
+// =============================================================================
+
+enum FxSource {
+  OPENEXCHANGERATES
+  AMAZON
+  MANUAL
+}
+
+model ExchangeRate {
+  id        String   @id @default(uuid()) @db.Uuid
+  /// ISO 4217 code, base = USD. e.g. "CAD" means 1 CAD = `rate` USD.
+  currency  String   @db.VarChar(3)
+  date      DateTime @db.Date
+  /// 1 unit of `currency` -> USD. Stored as Decimal for precision.
+  rate      Decimal  @db.Decimal(18, 8)
+  source    FxSource @default(OPENEXCHANGERATES)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([currency, date, source])
+  @@index([currency, date])
+  @@map("exchange_rates")
+}
+
+// =============================================================================
+// Audit log (mutations to financial / inventory state)
+// =============================================================================
+
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String?  @map("user_id") @db.Uuid
+  user       User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  /// e.g. "JournalEntry.update", "Inventory.adjustment"
+  action     String
+  resource   String
+  resourceId String?  @map("resource_id")
+  /// JSON before/after to support rollback investigation
+  before     Json?
+  after      Json?
+  metadata   Json?
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([resource, resourceId])
+  @@index([userId])
+  @@map("audit_logs")
+}
